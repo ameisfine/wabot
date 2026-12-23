@@ -487,6 +487,45 @@ function infogroupPrompt(remoteJid) {
 
 loadInfogroup();
 
+// ================== RIWAYAT CHAT SINGKAT ==================
+// Ingat beberapa pesan terakhir per percakapan (grup / japri Ame) supaya Abot
+// paham konteks obrolan. Disimpan di memori saja: hilang saat bot di-restart,
+// dan tiap percakapan dibatasi jumlah pesannya.
+const CHAT_MEMORY_MAX_TURNS = 10;
+const CHAT_MEMORY_MAX_CHATS = 50;
+const CHAT_MEMORY_MAX_CHARS = 400;
+const chatMemory = new Map();
+
+function rememberChatTurn(key, role, name, text) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const entry = {
+        role,
+        name: String(name || '').trim() || (role === 'bot' ? 'Abot' : 'Anggota'),
+        text: clean.slice(0, CHAT_MEMORY_MAX_CHARS)
+    };
+    let turns = chatMemory.get(key);
+    if (!turns) {
+        if (chatMemory.size >= CHAT_MEMORY_MAX_CHATS) {
+            chatMemory.delete(chatMemory.keys().next().value);
+        }
+        turns = [];
+        chatMemory.set(key, turns);
+    }
+    turns.push(entry);
+    while (turns.length > CHAT_MEMORY_MAX_TURNS) turns.shift();
+}
+
+/** Blok INFO SISTEM berisi riwayat chat terakhir untuk percakapan ini. */
+function chatMemoryBlock(key) {
+    const turns = chatMemory.get(key);
+    if (!turns || !turns.length) return '';
+    const lines = turns.map((turn) =>
+        turn.role === 'bot' ? `Abot: ${turn.text}` : `${turn.name}: ${turn.text}`
+    );
+    return `[INFO SISTEM: Riwayat pesan terakhir di percakapan ini (lama ke baru). Pakai hanya untuk memahami konteks obrolan, jangan sebut bahwa kamu membaca catatan atau riwayat: ${lines.join(' | ')}]\n`;
+}
+
 // ================== SAPAAN PAGI OTOMATIS (09:00 WIB) ==================
 const GREETING_HOUR_WIB = 9;
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -894,8 +933,8 @@ function rememberGroup(remoteJid) {
     }
 }
 
-/** Jarak (ms) menuju jam 09:00 WIB berikutnya */
-function msUntilNextGreeting() {
+/** Jarak (ms) menuju jam tertentu WIB berikutnya */
+function msUntilHourWib(hourWib) {
     const now = Date.now();
     const nowWib = new Date(now + WIB_OFFSET_MS);
     let targetMs =
@@ -903,7 +942,7 @@ function msUntilNextGreeting() {
             nowWib.getUTCFullYear(),
             nowWib.getUTCMonth(),
             nowWib.getUTCDate(),
-            GREETING_HOUR_WIB
+            hourWib
         ) - WIB_OFFSET_MS;
 
     // Kalau jam 09:00 hari ini sudah lewat, jadwalkan besok
@@ -1064,7 +1103,7 @@ function scheduleMorningGreeting() {
         return;
     }
 
-    const delay = msUntilNextGreeting();
+    const delay = msUntilHourWib(GREETING_HOUR_WIB);
     console.log(`Sapaan pagi berikutnya sekitar ${Math.round(delay / 60000)} menit lagi.`);
 
     greetingTimer = setTimeout(async () => {
@@ -1074,6 +1113,117 @@ function scheduleMorningGreeting() {
         } finally {
             // Selalu jadwalkan ulang untuk besok, walaupun pengiriman hari ini gagal
             scheduleMorningGreeting();
+        }
+    }, delay);
+}
+
+// ================== CATATAN PENYEDIA AI & LAPORAN HARIAN ==================
+// Hitung berapa kali tiap penyedia/model menjawab dan gagal per hari (WIB).
+// Ringkasan dikirim ke japri Sam Ame setiap hari jam AI_REPORT_HOUR_WIB (default 21:00).
+// Matikan dengan AI_REPORT_ENABLED=0 di .env.
+const AI_REPORT_ENABLED = process.env.AI_REPORT_ENABLED !== '0';
+const AI_REPORT_HOUR_ENV = Number(process.env.AI_REPORT_HOUR_WIB);
+const AI_REPORT_HOUR_WIB =
+    Number.isInteger(AI_REPORT_HOUR_ENV) && AI_REPORT_HOUR_ENV >= 0 && AI_REPORT_HOUR_ENV <= 23
+        ? AI_REPORT_HOUR_ENV
+        : 21;
+let aiReportTimer = null;
+let aiStats = freshAiStats();
+
+function freshAiStats() {
+    return { date: wibDateKey(), ok: {}, fail: {}, failNote: {} };
+}
+
+function rolloverAiStats() {
+    if (aiStats.date !== wibDateKey()) aiStats = freshAiStats();
+}
+
+function recordAiSuccess(providerName, modelName) {
+    rolloverAiStats();
+    const key = `${providerName} (${modelName})`;
+    aiStats.ok[key] = (aiStats.ok[key] || 0) + 1;
+}
+
+function recordAiFailure(providerName, modelName, reason) {
+    rolloverAiStats();
+    const key = `${providerName} (${modelName})`;
+    aiStats.fail[key] = (aiStats.fail[key] || 0) + 1;
+    aiStats.failNote[key] = reason ? shortErrorDetail(reason) : 'balasan kosong';
+}
+
+/** Teks laporan penyedia AI hari ini (WIB). */
+function formatAiStatsReport() {
+    rolloverAiStats();
+    const lines = [`Laporan AI Abot, ${wibDateLabel()}:`];
+    const okEntries = Object.entries(aiStats.ok).sort((a, b) => b[1] - a[1]);
+    const totalOk = okEntries.reduce((sum, [, count]) => sum + count, 0);
+    lines.push(`Total balasan AI: ${totalOk}`);
+    if (okEntries.length) {
+        lines.push('', 'Dijawab:');
+        for (const [key, count] of okEntries) lines.push(`- ${key}: ${count} kali`);
+    } else {
+        lines.push('Belum ada balasan AI hari ini.');
+    }
+    const failEntries = Object.entries(aiStats.fail).sort((a, b) => b[1] - a[1]);
+    if (failEntries.length) {
+        lines.push('', 'Gagal / pindah cadangan:');
+        for (const [key, count] of failEntries) {
+            lines.push(`- ${key}: ${count} kali (${aiStats.failNote[key] || '-'})`);
+        }
+    } else {
+        lines.push('', 'Tidak ada kegagalan penyedia.');
+    }
+    const info = TEXT_PROVIDERS.map(
+        (provider) =>
+            `${provider.name}: ${provider.apiKey ? 'kunci diset' : `${provider.keyName} belum diset`}`
+    );
+    info.push('Gemini: kunci diset');
+    lines.push('', `Status penyedia: ${info.join('; ')}.`);
+    return lines.join('\n');
+}
+
+function resetAiStats() {
+    aiStats = freshAiStats();
+}
+
+/** Kirim laporan penyedia AI ke japri Sam Ame. */
+async function sendAiStatsReport() {
+    const report = formatAiStatsReport();
+    console.log(`Laporan AI harian: ${report.replace(/\n/g, ' | ')}`);
+    if (!botSock || !botConnected) {
+        console.log('Laporan AI tidak terkirim: bot sedang tidak terhubung ke WhatsApp.');
+        return false;
+    }
+    try {
+        await botSock.sendMessage(`${AME_NUMBER}@s.whatsapp.net`, { text: report });
+        console.log('Laporan AI harian terkirim ke japri Sam Ame.');
+        return true;
+    } catch (err) {
+        console.error('Gagal mengirim laporan AI ke japri Sam Ame:', shortErrorDetail(err));
+        return false;
+    }
+}
+
+function scheduleAiStatsReport() {
+    if (aiReportTimer) clearTimeout(aiReportTimer);
+    aiReportTimer = null;
+
+    if (!AI_REPORT_ENABLED) {
+        console.log('Laporan AI harian NONAKTIF. Isi AI_REPORT_ENABLED=1 di .env untuk menyalakan.');
+        return;
+    }
+
+    const delay = msUntilHourWib(AI_REPORT_HOUR_WIB);
+    console.log(
+        `Laporan AI harian berikutnya sekitar ${Math.round(delay / 60000)} menit lagi (jam ${AI_REPORT_HOUR_WIB}:00 WIB).`
+    );
+
+    aiReportTimer = setTimeout(async () => {
+        aiReportTimer = null;
+        try {
+            if (await sendAiStatsReport()) resetAiStats();
+        } finally {
+            scheduleAiStatsReport();
         }
     }, delay);
 }
@@ -1250,15 +1400,18 @@ async function generateText({
                     });
                     if (text) {
                         console.log(`${label}: dijawab oleh ${provider.name} (${modelName}).`);
+                        recordAiSuccess(provider.name, modelName);
                         return text;
                     }
                     console.log(
                         `${label}: ${provider.name} ${modelName} membalas kosong, mencoba cadangan...`
                     );
+                    recordAiFailure(provider.name, modelName, 'balasan kosong');
                 } catch (err) {
                     console.log(
                         `${label}: ${provider.name} ${modelName} gagal: ${shortErrorDetail(err)}, mencoba cadangan...`
                     );
+                    recordAiFailure(provider.name, modelName, err);
                     await new Promise((resolve) => setTimeout(resolve, 1000));
                 }
             }
@@ -1274,9 +1427,11 @@ async function generateText({
             });
             if (response.text) {
                 console.log(`${label}: dijawab oleh Gemini (${modelName}).`);
+                recordAiSuccess('Gemini', modelName);
                 return response.text;
             }
             console.log(`${label}: Gemini ${modelName} membalas kosong, mencoba cadangan...`);
+            recordAiFailure('Gemini', modelName, 'balasan kosong');
         } catch (apiErr) {
             const status =
                 typeof apiErr?.status === 'number' || typeof apiErr?.status === 'string'
@@ -1285,6 +1440,7 @@ async function generateText({
             console.log(
                 `${label}: Gemini ${modelName} gagal (${status}): ${shortErrorDetail(apiErr)}, mencoba cadangan...`
             );
+            recordAiFailure('Gemini', modelName, apiErr);
             await new Promise((resolve) => setTimeout(resolve, 1500));
         }
     }
@@ -1352,6 +1508,15 @@ function plainReply(text) {
 const SHORT_REPLY_INSTRUCTION = `[INFO SISTEM: Balas singkat, santai, dan boleh guyon dalam satu paragraf pendek saja, maksimal 2-4 kalimat atau sekitar 300 karakter. Boleh pakai emoji ketawa atau nangis. Jangan pakai daftar bernomor, daftar poin, tabel, atau judul. Langsung ke inti jawaban.]\n`;
 const LONG_REPLY_INSTRUCTION = `[INFO SISTEM: Pesan ini memuat "jawab panjang". Lakukan analisa mendalam dan beri jawaban yang panjang dan lengkap. Boleh lebih dari satu paragraf, boleh pakai daftar bernomor dan detail. Tetap santai dan enak dibaca di HP.]\n`;
 const ASKS_LONG_REPLY = /jawab panjang/i;
+
+/** Aturan balasan grup untuk teks pesan (dan kutipan): pendek, atau panjang kalau "jawab panjang". */
+function groupReplyRule(cleanText, quotedText = '') {
+    const wantsLongReply = ASKS_LONG_REPLY.test(`${cleanText || ''} ${quotedText || ''}`);
+    return {
+        wantsLongReply,
+        instruction: wantsLongReply ? LONG_REPLY_INSTRUCTION : SHORT_REPLY_INSTRUCTION
+    };
+}
 
 
 /**
@@ -1598,6 +1763,41 @@ async function handleAmePrivateChat(sock, msg, message, remoteJid, text) {
             return;
         }
 
+        // Perintah: "uji grup <pesan>" -> coba aturan balasan grup (pendek / jawab panjang)
+        // tanpa mengirim apa pun ke grup. Hasil dan statistiknya dibalas ke japri Ame.
+        const ujiGrupMatch = cleanText.match(
+            /^(?:abot[,\s]*)?(?:uji|tes)[,\s]+(?:balasan[,\s]+)?grup[,\s:]+([\s\S]+)$/i
+        );
+        if (ujiGrupMatch) {
+            const testText = ujiGrupMatch[1].trim();
+            const rule = groupReplyRule(testText);
+            const prompt = `${rule.instruction}[INFO SISTEM: Ini uji coba aturan balasan grup. Anggota grup bernama "Sam" mengirim pesan berikut.]\nPesan user: ${testText}`;
+            const raw = await generateText({
+                payload: prompt,
+                prompt,
+                systemInstruction: systemInstruction(),
+                temperature: 0.9,
+                label: 'Uji balasan grup'
+            });
+            if (!raw) {
+                await reply('Waduh, uji balasan grup gagal. Semua penyedia AI tidak menjawab, Sam.');
+                return;
+            }
+            const out = plainReply(raw).trim();
+            const lineCount = out.split('\n').filter((line) => line.trim()).length;
+            const mode = rule.wantsLongReply ? 'jawab panjang' : 'pendek';
+            await reply(
+                `Uji balasan grup (mode: ${mode})\nKarakter: ${out.length} | Baris: ${lineCount}\n\n${out}`
+            );
+            return;
+        }
+
+        // Perintah: "laporan ai" -> ringkasan penyedia AI hari ini (tidak direset)
+        if (/^(?:abot[,\s]*)?(?:laporan|rekap|statistik)[,\s]+ai[.!]*$/i.test(cleanText)) {
+            await reply(formatAiStatsReport());
+            return;
+        }
+
         // Perintah: "bikin greeting/ucapan ..." -> ucapan hari besar dibuat lalu dikirim ke semua grup
         if (
             /^(?:abot[,\s]*)?(?:bikin|buat|buatkan|bikinin|tulis|tuliskan|susun|susunkan)[,\s]+(?:greeting|ucapan|sapaan|ucapan selamat|greeting ucapan)\b/i.test(
@@ -1738,7 +1938,7 @@ async function handleAmePrivateChat(sock, msg, message, remoteJid, text) {
         await sock.sendPresenceUpdate('composing', remoteJid);
 
         const mapsBlockJapri = await googleMapsInfoBlock(cleanText);
-        const promptToSend = `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri), lewat chat pribadi (japri). Panggil dia "Sam".]\n${mapsBlockJapri}Pesan user: ${cleanText}`;
+        const promptToSend = `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri), lewat chat pribadi (japri). Panggil dia "Sam".]\n${mapsBlockJapri}${chatMemoryBlock(`private:${remoteJid}`)}Pesan user: ${cleanText}`;
         const contentsPayload = [promptToSend];
 
         if (message.imageMessage) {
@@ -1772,7 +1972,10 @@ async function handleAmePrivateChat(sock, msg, message, remoteJid, text) {
         if (replyText) {
             const replyDelayMs = 1000 + Math.floor(Math.random() * 1001);
             await new Promise((resolve) => setTimeout(resolve, replyDelayMs));
-            await sock.sendMessage(remoteJid, { text: plainReply(replyText) }, { quoted: msg });
+            const cleanReply = plainReply(replyText);
+            await sock.sendMessage(remoteJid, { text: cleanReply }, { quoted: msg });
+            rememberChatTurn(`private:${remoteJid}`, 'user', 'Sam', cleanText || '(mengirim gambar)');
+            rememberChatTurn(`private:${remoteJid}`, 'bot', 'Abot', cleanReply);
         } else {
             await reply('Waduh, otakku lagi agak nge-lag nih, Sam. Coba kirim lagi bentar ya.');
         }
@@ -1918,8 +2121,7 @@ async function handleMessage(sock, msg) {
         promptToSend += `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri). Panggil dia dengan sapaan "Sam", berikan dukungan, setujui pendapatnya, atau bantu jelaskan maksudnya sebagai asistennya!]\n`;
     }
     // Semua grup default dibalas pendek, kecuali pesan meminta "jawab panjang".
-    const wantsLongReply = ASKS_LONG_REPLY.test(`${cleanText || ''} ${quotedText || ''}`);
-    promptToSend += wantsLongReply ? LONG_REPLY_INSTRUCTION : SHORT_REPLY_INSTRUCTION;
+    promptToSend += groupReplyRule(cleanText, quotedText).instruction;
     if (senderName) {
         promptToSend += `[INFO SISTEM: Pengirim pesan ini bernama "${senderName}" di file .contacts. Panggil dia "${nicknameFor(senderName)}", jangan pakai panggilan lain.]\n`;
     }
@@ -1950,6 +2152,8 @@ async function handleMessage(sock, msg) {
     if (quotedText) {
         promptToSend += `[Konteks pesan sebelumnya yang dibalas: "${quotedText}"]\n\n`;
     }
+    // Riwayat chat singkat di grup ini supaya Abot paham konteks obrolan
+    promptToSend += chatMemoryBlock(`group:${remoteJid}`);
     // Baca link Google Maps (jika ada) supaya Abot tahu lokasi yang dimaksud, bukan menebak.
     const mapsBlockGroup = await googleMapsInfoBlock(`${text || ''} ${quotedText || ''}`);
     if (mapsBlockGroup) promptToSend += mapsBlockGroup;
@@ -2014,8 +2218,11 @@ async function handleMessage(sock, msg) {
             // Jeda 2-3 detik sebelum membalas supaya terasa lebih natural, seperti sedang mengetik.
             const replyDelayMs = 2000 + Math.floor(Math.random() * 1001);
             await new Promise((resolve) => setTimeout(resolve, replyDelayMs));
-            await sock.sendMessage(remoteJid, { text: plainReply(replyText) }, { quoted: msg });
-            logBiodataUsage(remoteJid, bioUsed, plainReply(replyText));
+            const cleanReply = plainReply(replyText);
+            await sock.sendMessage(remoteJid, { text: cleanReply }, { quoted: msg });
+            logBiodataUsage(remoteJid, bioUsed, cleanReply);
+            rememberChatTurn(`group:${remoteJid}`, 'user', senderName, cleanText || '(mengirim gambar)');
+            rememberChatTurn(`group:${remoteJid}`, 'bot', 'Abot', cleanReply);
         } else if (hasImageAttachment) {
             // Gemini gagal membaca gambar dan Vaaya/Groq tidak bisa melihat gambar.
             // Jangan diam saja: beri tahu pengirim dengan singkat.
@@ -2091,6 +2298,9 @@ async function startBot() {
 
             // Jadwalkan sapaan pagi sekali saja (tidak dobel saat reconnect)
             if (!greetingTimer) scheduleMorningGreeting();
+
+            // Jadwalkan laporan penyedia AI harian sekali saja
+            if (!aiReportTimer) scheduleAiStatsReport();
 
             // Kalau bot baru online setelah jam 09:00 WIB, susulkan sapaan sekali untuk hari ini
             setTimeout(() => {
