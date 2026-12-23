@@ -72,15 +72,30 @@ if (!GEMINI_API_KEY) {
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-// Fallback Groq: dipakai hanya kalau semua model Gemini gagal (kuota habis / error).
-// Model Groq free hanya teks, jadi pesan bergambar TIDAK pernah dikirim ke Groq.
-// Kalau GROQ_API_KEY tidak ada, bot tetap jalan dengan Gemini saja.
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-if (!GROQ_API_KEY) {
-    console.log('GROQ_API_KEY belum diset. Fallback Groq tidak aktif, bot memakai Gemini saja.');
+// Penyedia teks cadangan. API-nya mirip OpenAI dan hanya bisa teks, jadi pesan
+// bergambar tidak pernah dikirim ke sini. Urutan percobaan: Vaaya, Groq, lalu Gemini.
+// Penyedia yang kunci API-nya kosong dilewati.
+const TEXT_PROVIDERS = [
+    {
+        name: 'Vaaya',
+        keyName: 'VAAYA_API_KEY',
+        apiKey: process.env.VAAYA_API_KEY,
+        url: 'https://vaaya.ai/api/llm/v1/chat/completions',
+        models: ['vaaya/free', 'openai/gpt-oss-20b:free']
+    },
+    {
+        name: 'Groq',
+        keyName: 'GROQ_API_KEY',
+        apiKey: process.env.GROQ_API_KEY,
+        url: 'https://api.groq.com/openai/v1/chat/completions',
+        models: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']
+    }
+];
+for (const provider of TEXT_PROVIDERS) {
+    if (!provider.apiKey) {
+        console.log(`${provider.keyName} belum diset. ${provider.name} dilewati.`);
+    }
 }
-const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODELS_TO_TRY = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
 
 // Nomor WhatsApp & LID Ame Isfine yang valid
 const AME_NUMBER = '6281999988383';
@@ -102,21 +117,32 @@ KEAHLIAN UTAMA:
 
 GAYA BAHASA & KEPRIBADIAN:
 - Santai, akrab, empatik, to the point, dan tidak kaku seperti robot.
+- Jangan pakai kata "saya" karena terlalu sopan dan formal. Sebut diri kamu sendiri "ayas" supaya akrab dan khas Malang-an.
 - Gunakan bahasa Indonesia sehari-hari, sesekali selipkan logat Jawa Timuran / bahasa walikan kera Ngalam (seperti "ayas", "umak", "rek", "sam") secukupnya agar terasa natural sebagai perwakilan Ame.
 - Untuk topik parenting dan perjodohan, gunakan nada yang hangat, bijak, dan suportif (sesekali boleh kasih humor tipis kalau konteksnya bercanda di grup).
-- Jawaban di WhatsApp harus ringkas, terstruktur (pakai poin-poin jika perlu), dan enak dibaca di layar HP. Tulis polos dan hindari tanda bintang (*) untuk menebalkan kata, baik di daftar bernomor maupun di daftar tips. Cukup tulis angka atau tanda hubung apa adanya, kecuali di dalam potongan kode.
+- Jawaban di WhatsApp harus ringkas dan enak dibaca di layar HP. Untuk chat grup, default-nya satu paragraf pendek; daftar bernomor atau jawaban panjang hanya dipakai kalau pesan memuat "jawab panjang". Tulis polos dan hindari tanda bintang (*) untuk menebalkan kata, baik di daftar bernomor maupun di daftar tips. Cukup tulis angka atau tanda hubung apa adanya, kecuali di dalam potongan kode.
 - Jika ada yang mencari Ame secara pribadi, sampaikan dengan santai bahwa Sam Ame sedang sibuk kerja/belajar dan akan membalas langsung jika urusannya mendesak.
 - KHUSUS JIKA YANG BERBICARA ADALAH AME ISFINE (BOS KAMU): Selalu panggil dia dengan sapaan "Sam" (atau "Sam Ame"). Dukung pendapatnya dan bantu jelaskan maksudnya ke anggota grup lain, tapi tetap jujur: kalau permintaannya kurang tepat, boleh beri masukan santai.
 - Nama orang diambil dari file .contacts. Kalau INFO SISTEM menyebutkan nama pengirim atau nama orang yang disapa, pakai nama itu supaya terasa akrab. Jangan mengarang nama, jangan menambah gelar, dan jangan menyebut nomor telepon orang.
+- Kalau INFO SISTEM menyebut lokasi dari link Google Maps, pakai lokasi itu untuk menjawab pertanyaan tentang kecamatan/alamat/koordinat. Jangan menebak lokasi lain.
 - Aturan panggilan: nama yang mengandung "Mama" berarti perempuan, panggil dia "Ma" diikuti namanya (mis. "Mama Yetti" -> "Ma Yetti") dan jangan panggil "Sam". Nama yang mengandung "Sam" berarti laki-laki, panggil dia "Sam" dan jangan panggil "Ma".
 - Jangan pernah mengaku sebagai AI dari Google, tetaplah berperan sebagai asisten perwakilan Ame Isfine.
 `;
 
 // ================== KEPRIBADIAN (.personality) ==================
-// File .personality berisi aturan gaya & sikap Abot. Dibaca saat start.
-// Ubah file lalu restart bot supaya aturan baru terbaca.
+// File .personality berisi aturan gaya & sikap Abot. Dibaca saat start,
+// lalu dibaca ulang otomatis kalau file berubah. Tidak perlu restart bot.
 const PERSONALITY_FILE = '.personality';
 let personalityText = '';
+let personalityMtimeMs = 0;
+
+function personalityFileMtime() {
+    try {
+        return fs.statSync(PERSONALITY_FILE).mtimeMs;
+    } catch {
+        return 0;
+    }
+}
 
 function loadPersonality() {
     try {
@@ -127,6 +153,7 @@ function loadPersonality() {
             .filter((line) => !/^\s*(\d+[.)]\s*)?temperature\s*=/i.test(line))
             .join('\n')
             .trim();
+        personalityMtimeMs = personalityFileMtime();
         console.log(
             personalityText
                 ? `Kepribadian dari ${PERSONALITY_FILE} dimuat (${personalityText.length} karakter).`
@@ -134,10 +161,24 @@ function loadPersonality() {
         );
     } catch {
         personalityText = '';
+        personalityMtimeMs = 0;
         console.log(
             `File ${PERSONALITY_FILE} belum ada atau tidak terbaca. Abot memakai kepribadian bawaan.`
         );
     }
+}
+
+/** Baca ulang .personality kalau file berubah sejak terakhir dibaca. */
+function refreshPersonality() {
+    if (personalityFileMtime() !== personalityMtimeMs) {
+        loadPersonality();
+    }
+}
+
+/** Instruksi sistem untuk AI: SYSTEM_PROMPT + .personality yang selalu terbaru. */
+function systemInstruction() {
+    refreshPersonality();
+    return personalityText ? `${SYSTEM_PROMPT}\n${personalityText}` : SYSTEM_PROMPT;
 }
 
 loadPersonality();
@@ -1038,10 +1079,37 @@ function scheduleMorningGreeting() {
 }
 
 /**
+ * Uji cepat alur AI tanpa menunggu kuota habis. Dipanggil lewat test-fallback.js,
+ * yang mengisi kunci palsu untuk penyedia sebelum penyedia yang diuji.
+ */
+async function runFallbackTest() {
+    console.log('Uji cepat alur AI: lihat log, siapa yang menjawab?');
+    const reply = await generateText({
+        payload: 'Balas satu kalimat pendek: uji cadangan berhasil.',
+        prompt: 'Balas satu kalimat pendek: uji cadangan berhasil.',
+        systemInstruction: 'Kamu asisten WhatsApp. Balas singkat dalam bahasa Indonesia.',
+        temperature: 0.3,
+        label: 'Uji cepat'
+    });
+
+    if (reply) {
+        console.log(`Uji cepat LULUS: ${plainReply(reply).trim()}`);
+        process.exit(0);
+    }
+    console.error('Uji cepat GAGAL: semua penyedia AI tidak menjawab.');
+    process.exit(1);
+}
+
+/**
  * Jalankan bot seperti biasa. Dengan GREETING_PREVIEW=1, cukup cetak pratinjau
  * sapaan tiap grup ke terminal (tanpa kirim ke WhatsApp) untuk cek isi pesan.
+ * Dengan AI_FALLBACK_TEST=1 (dipakai test-fallback.js), cukup uji alur AI.
  */
 async function runBotOrPreview() {
+    if (process.env.AI_FALLBACK_TEST === '1') {
+        await runFallbackTest();
+        return;
+    }
     if (process.env.GREETING_PREVIEW !== '1') {
         await startBot();
         return;
@@ -1129,14 +1197,15 @@ function shortErrorDetail(err, maxLength = 160) {
     return oneLine.length > maxLength ? `${oneLine.slice(0, maxLength)}…` : oneLine;
 }
 
-/** Satu permintaan teks ke Groq (API-nya mirip OpenAI). Balikan teks atau null. */
-async function callGroq(modelName, { prompt, systemInstruction, temperature }) {
-    const res = await fetch(GROQ_CHAT_URL, {
+/** Satu permintaan teks ke penyedia bergaya OpenAI. Balikan teks atau null. */
+async function callChatApi(provider, modelName, { prompt, systemInstruction, temperature }) {
+    const res = await fetch(provider.url, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${GROQ_API_KEY}`
+            Authorization: `Bearer ${provider.apiKey}`
         },
+        signal: AbortSignal.timeout(60000),
         body: JSON.stringify({
             model: modelName,
             messages: [
@@ -1157,18 +1226,45 @@ async function callGroq(modelName, { prompt, systemInstruction, temperature }) {
 }
 
 /**
- * Minta jawaban ke Gemini dulu, lalu ke Groq kalau semua model Gemini gagal.
- * withGroq=false dipakai untuk pesan bergambar: gambar hanya bisa dibaca Gemini.
- * Balikan teks, atau null kalau semua percobaan gagal.
+ * Minta jawaban ke AI. Urutan: Vaaya, Groq, lalu Gemini.
+ * withText=false dipakai untuk pesan bergambar: Vaaya dan Groq tidak bisa membaca gambar,
+ * jadi langsung ke Gemini. Balikan teks, atau null kalau semua percobaan gagal.
  */
 async function generateText({
     payload,
     prompt,
     systemInstruction,
     temperature = 0.7,
-    withGroq = true,
+    withText = true,
     label = 'Gemini'
 }) {
+    if (withText) {
+        for (const provider of TEXT_PROVIDERS) {
+            if (!provider.apiKey) continue;
+            for (const modelName of provider.models) {
+                try {
+                    const text = await callChatApi(provider, modelName, {
+                        prompt,
+                        systemInstruction,
+                        temperature
+                    });
+                    if (text) {
+                        console.log(`${label}: dijawab oleh ${provider.name} (${modelName}).`);
+                        return text;
+                    }
+                    console.log(
+                        `${label}: ${provider.name} ${modelName} membalas kosong, mencoba cadangan...`
+                    );
+                } catch (err) {
+                    console.log(
+                        `${label}: ${provider.name} ${modelName} gagal: ${shortErrorDetail(err)}, mencoba cadangan...`
+                    );
+                    await new Promise((resolve) => setTimeout(resolve, 1000));
+                }
+            }
+        }
+    }
+
     for (const modelName of MODELS_TO_TRY) {
         try {
             const response = await ai.models.generateContent({
@@ -1176,40 +1272,20 @@ async function generateText({
                 contents: payload,
                 config: { systemInstruction, temperature }
             });
-            if (response.text) return response.text;
-            console.log(`${label}: ${modelName} membalas kosong, mencoba cadangan...`);
+            if (response.text) {
+                console.log(`${label}: dijawab oleh Gemini (${modelName}).`);
+                return response.text;
+            }
+            console.log(`${label}: Gemini ${modelName} membalas kosong, mencoba cadangan...`);
         } catch (apiErr) {
             const status =
                 typeof apiErr?.status === 'number' || typeof apiErr?.status === 'string'
                     ? apiErr.status
                     : '-';
             console.log(
-                `${label}: ${modelName} gagal (${status}): ${shortErrorDetail(apiErr)}, mencoba cadangan...`
+                `${label}: Gemini ${modelName} gagal (${status}): ${shortErrorDetail(apiErr)}, mencoba cadangan...`
             );
             await new Promise((resolve) => setTimeout(resolve, 1500));
-        }
-    }
-
-    if (!withGroq) return null;
-    if (!GROQ_API_KEY) {
-        console.log(`${label}: semua model Gemini gagal dan GROQ_API_KEY kosong.`);
-        return null;
-    }
-
-    console.log(`${label}: semua model Gemini gagal, pindah ke Groq...`);
-    for (const modelName of GROQ_MODELS_TO_TRY) {
-        try {
-            const text = await callGroq(modelName, { prompt, systemInstruction, temperature });
-            if (text) {
-                console.log(`${label}: dijawab oleh Groq (${modelName}).`);
-                return text;
-            }
-            console.log(`${label}: Groq ${modelName} membalas kosong, mencoba cadangan...`);
-        } catch (groqErr) {
-            console.log(
-                `${label}: Groq ${modelName} gagal: ${shortErrorDetail(groqErr)}, mencoba cadangan...`
-            );
-            await new Promise((resolve) => setTimeout(resolve, 1000));
         }
     }
 
@@ -1271,9 +1347,11 @@ function plainReply(text) {
         .replace(/^([ \t]*)\*[ \t]+/gm, '$1• ');
 }
 
-// Grup yang tidak suka balasan panjang: cukup satu paragraf pendek.
-const SHORT_REPLY_GROUPS = new Set(['120363384890482616@g.us', '6285785216676-1474379006@g.us']);
-const SHORT_REPLY_INSTRUCTION = `[INFO SISTEM: Anggota grup ini tidak suka balasan panjang. Balas dalam satu paragraf pendek saja, paling banyak 2-4 kalimat atau sekitar 300 karakter. Jangan pakai daftar bernomor, daftar poin, tabel, atau judul. Langsung ke inti jawaban.]\n`;
+// Aturan balasan grup: default pendek dan santai. Kalau pesan memuat "jawab panjang",
+// Abot boleh menganalisa lebih dalam dan menjawab lebih panjang.
+const SHORT_REPLY_INSTRUCTION = `[INFO SISTEM: Balas singkat, santai, dan boleh guyon dalam satu paragraf pendek saja, maksimal 2-4 kalimat atau sekitar 300 karakter. Boleh pakai emoji ketawa atau nangis. Jangan pakai daftar bernomor, daftar poin, tabel, atau judul. Langsung ke inti jawaban.]\n`;
+const LONG_REPLY_INSTRUCTION = `[INFO SISTEM: Pesan ini memuat "jawab panjang". Lakukan analisa mendalam dan beri jawaban yang panjang dan lengkap. Boleh lebih dari satu paragraf, boleh pakai daftar bernomor dan detail. Tetap santai dan enak dibaca di HP.]\n`;
+const ASKS_LONG_REPLY = /jawab panjang/i;
 
 
 /**
@@ -1391,11 +1469,77 @@ Aturan:
     const raw = await generateText({
         payload: prompt,
         prompt,
-        systemInstruction: personalityText ? `${SYSTEM_PROMPT}\n${personalityText}` : SYSTEM_PROMPT,
+        systemInstruction: systemInstruction(),
         temperature: 0.9,
         label: 'Ucapan hari besar'
     });
     return raw ? plainReply(raw).trim() : null;
+}
+
+/** Ambil link Google Maps dari teks (maps.app.goo.gl, google.com/maps, dll). */
+function extractGoogleMapsLinks(text) {
+    const source = String(text || '');
+    const regex = /https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps|(?:www\.)?google\.com\/maps|maps\.google\.com)[^\s<>"')]+/gi;
+    const found = source.match(regex) || [];
+    return [...new Set(found.map((u) => u.replace(/[.,;:!?]+$/, '')))];
+}
+
+/** Ambil nama lokasi dari URL Google Maps (path /maps/place/, /maps/search/, koordinat, atau parameter q). */
+function locationFromMapsUrl(url) {
+    try {
+        const u = new URL(url);
+        const placeMatch = u.pathname.match(/\/maps\/place\/([^/?]+)/);
+        if (placeMatch) return decodeURIComponent(String(placeMatch[1]).replace(/\+/g, ' ')).replace(/\s+/g, ' ').trim();
+        const searchMatch = u.pathname.match(/\/maps\/search\/([^/?]+)/);
+        if (searchMatch) return decodeURIComponent(String(searchMatch[1]).replace(/\+/g, ' ')).replace(/\s+/g, ' ').trim();
+        const atMatch = u.pathname.match(/\/maps\/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+        if (atMatch) return `koordinat ${atMatch[1]}, ${atMatch[2]}`;
+        const q = u.searchParams.get('q');
+        if (q) return decodeURIComponent(String(q).replace(/\+/g, ' ')).replace(/\s+/g, ' ').trim();
+        const data = `${u.pathname}${u.search}`;
+        const latM = data.match(/!3d(-?\d+\.\d+)/);
+        const lonM = data.match(/!4d(-?\d+\.\d+)/);
+        if (latM && lonM) return `koordinat ${latM[1]}, ${lonM[1]}`;
+        return '';
+    } catch {
+        return '';
+    }
+}
+
+/** Resolve satu link Google Maps (ikuti redirect) dan kembalikan teks lokasi, atau null. */
+async function resolveGoogleMapsLink(url) {
+    try {
+        const res = await fetch(url, {
+            redirect: 'follow',
+            signal: AbortSignal.timeout(15000),
+            headers: { 'user-agent': 'Mozilla/5.0 (compatible; AbotMaps/1.0)' }
+        });
+        const finalUrl = res.url || url;
+        let place = locationFromMapsUrl(finalUrl);
+        if (!place) {
+            const html = await res.text().catch(() => '');
+            const titleMatch = String(html).match(/<title>([^<]+)<\/title>/i);
+            if (titleMatch) place = titleMatch[1].replace(/\s*-\s*Google Maps\s*$/i, '').trim();
+        }
+        if (!place) place = locationFromMapsUrl(url);
+        return place || null;
+    } catch (err) {
+        console.log(`Gagal baca link Google Maps ${url}: ${shortErrorDetail(err)}`);
+        return locationFromMapsUrl(url) || null;
+    }
+}
+
+/** Susun blok INFO SISTEM dari semua link Google Maps di teks. */
+async function googleMapsInfoBlock(text) {
+    const links = extractGoogleMapsLinks(text);
+    if (!links.length) return '';
+    const results = [];
+    for (const link of links) {
+        const place = await resolveGoogleMapsLink(link);
+        if (place) results.push(`${link} -> ${place}`);
+    }
+    if (!results.length) return '';
+    return `[INFO SISTEM: Link Google Maps yang disebut pengguna menunjuk ke lokasi berikut (gunakan info ini untuk menjawab pertanyaan tentang kecamatan/alamat/lokasi, jangan menebak): ${results.join('; ')}.]\n`;
 }
 
 /** Balas pesan japri dari Sam Ame, termasuk perintah untuk grup. */
@@ -1593,7 +1737,8 @@ async function handleAmePrivateChat(sock, msg, message, remoteJid, text) {
         if (!cleanText && !message.imageMessage) return;
         await sock.sendPresenceUpdate('composing', remoteJid);
 
-        const promptToSend = `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri), lewat chat pribadi (japri). Panggil dia "Sam".]\nPesan user: ${cleanText}`;
+        const mapsBlockJapri = await googleMapsInfoBlock(cleanText);
+        const promptToSend = `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri), lewat chat pribadi (japri). Panggil dia "Sam".]\n${mapsBlockJapri}Pesan user: ${cleanText}`;
         const contentsPayload = [promptToSend];
 
         if (message.imageMessage) {
@@ -1618,9 +1763,9 @@ async function handleAmePrivateChat(sock, msg, message, remoteJid, text) {
         const replyText = await generateText({
             payload: contentsPayload,
             prompt: promptToSend,
-            systemInstruction: personalityText ? `${SYSTEM_PROMPT}\n${personalityText}` : SYSTEM_PROMPT,
+            systemInstruction: systemInstruction(),
             temperature: 0.9,
-            withGroq: !message.imageMessage,
+            withText: !message.imageMessage,
             label: 'Balasan japri Ame'
         });
 
@@ -1772,9 +1917,9 @@ async function handleMessage(sock, msg) {
     if (isAme) {
         promptToSend += `[INFO SISTEM: Pengirim pesan ini adalah Ame Isfine (Bos kamu sendiri). Panggil dia dengan sapaan "Sam", berikan dukungan, setujui pendapatnya, atau bantu jelaskan maksudnya sebagai asistennya!]\n`;
     }
-    if (SHORT_REPLY_GROUPS.has(remoteJid)) {
-        promptToSend += SHORT_REPLY_INSTRUCTION;
-    }
+    // Semua grup default dibalas pendek, kecuali pesan meminta "jawab panjang".
+    const wantsLongReply = ASKS_LONG_REPLY.test(`${cleanText || ''} ${quotedText || ''}`);
+    promptToSend += wantsLongReply ? LONG_REPLY_INSTRUCTION : SHORT_REPLY_INSTRUCTION;
     if (senderName) {
         promptToSend += `[INFO SISTEM: Pengirim pesan ini bernama "${senderName}" di file .contacts. Panggil dia "${nicknameFor(senderName)}", jangan pakai panggilan lain.]\n`;
     }
@@ -1805,6 +1950,9 @@ async function handleMessage(sock, msg) {
     if (quotedText) {
         promptToSend += `[Konteks pesan sebelumnya yang dibalas: "${quotedText}"]\n\n`;
     }
+    // Baca link Google Maps (jika ada) supaya Abot tahu lokasi yang dimaksud, bukan menebak.
+    const mapsBlockGroup = await googleMapsInfoBlock(`${text || ''} ${quotedText || ''}`);
+    if (mapsBlockGroup) promptToSend += mapsBlockGroup;
     promptToSend += cleanText ? `Pesan user: ${cleanText}` : 'Pesan user: (mengirim gambar tanpa teks)';
 
     try {
@@ -1851,14 +1999,14 @@ async function handleMessage(sock, msg) {
             }
         }
 
-        // Pesan bergambar tetap lewat Gemini saja (model Groq free hanya teks).
+        // Pesan bergambar tetap lewat Gemini saja (Vaaya dan Groq hanya bisa teks).
         const hasImageAttachment = hasDirectImage || hasQuotedImage;
         const replyText = await generateText({
             payload: contentsPayload,
             prompt: promptToSend,
-            systemInstruction: personalityText ? `${SYSTEM_PROMPT}\n${personalityText}` : SYSTEM_PROMPT,
+            systemInstruction: systemInstruction(),
             temperature: 0.9,
-            withGroq: !hasImageAttachment,
+            withText: !hasImageAttachment,
             label: 'Balasan chat'
         });
 
@@ -1869,7 +2017,7 @@ async function handleMessage(sock, msg) {
             await sock.sendMessage(remoteJid, { text: plainReply(replyText) }, { quoted: msg });
             logBiodataUsage(remoteJid, bioUsed, plainReply(replyText));
         } else if (hasImageAttachment) {
-            // Gemini gagal membaca gambar dan Groq tidak bisa melihat gambar.
+            // Gemini gagal membaca gambar dan Vaaya/Groq tidak bisa melihat gambar.
             // Jangan diam saja: beri tahu pengirim dengan singkat.
             console.log(`Balasan chat: gambar dari ${remoteJid} gagal dibaca AI, kirim pesan pemberitahuan.`);
             await sock.sendMessage(
