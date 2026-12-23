@@ -1,0 +1,10 @@
+node_modules/
+auth_info/
+.env
+greeting_groups.json
+greeting_state.json
+.contacts
+.biodata
+.infogroup
+bot.log
+daftar id grup.txt
